@@ -44,6 +44,7 @@ intercept('literal', 'Not', evalNot);
 // already read it). Rename the declared names here, at parse, so every stage sees the body's own variables;
 // references before the declaration still read the outer variable, as OPA's do.
 let freshCount = 0;
+const renamedFrom = new Map();
 
 function renameVars(node, active) {
   if (node === null || typeof node !== 'object') return;
@@ -72,7 +73,11 @@ function renameBodyDecls(node, inherited = new Map()) {
     if (!explicit) { body.forEach((lit) => renameVars(lit, inherited)); continue; }
     const active = new Map(inherited);
     const declare = (v) => {
-      if (!active.has(v.name)) active.set(v.name, `__l021_${freshCount++}__`);
+      if (!active.has(v.name)) {
+        const fresh = `__l021_${freshCount++}__`;
+        active.set(v.name, fresh);
+        renamedFrom.set(fresh, v.name);
+      }
       v.name = active.get(v.name);
     };
     for (const lit of body) {
@@ -100,10 +105,53 @@ function renameBodyDecls(node, inherited = new Map()) {
 // the `logic` table's `not` entry when it is registered; reading the body here instead would leave its
 // literals unrenamed, so enumeration, iteration and `:=` inside the body would not evaluate as OPA's do.
 // A plain `not expr` is this leaf's: the inner literal, negated, with `and`/`or` not read into it.
+// True when the `{` at the cursor opens a set comprehension (`{x | ...}`): a `|`
+// at the outer brace depth, before its close. That is a term, never a body.
+function opensComprehension(p) {
+  let depth = 0;
+  for (let i = 0; ; i++) {
+    const tok = p.peek(i);
+    if (tok.type === 'eof') return false;
+    if (tok.value === '{' || tok.value === '(' || tok.value === '[') depth++;
+    else if (tok.value === '}' || tok.value === ')' || tok.value === ']') { if (--depth === 0) return false; }
+    else if (tok.value === '|' && depth === 1) return true;
+  }
+}
+
+// True when an operator follows the matching close of the `{` at the cursor
+// (`not {1} == {1}`): the braces held a term the operator applies to, not a body.
+function operatorAfterClose(p) {
+  let depth = 0;
+  for (let i = 0; ; i++) {
+    const tok = p.peek(i);
+    if (tok.type === 'eof') return false;
+    if (tok.value === '{' || tok.value === '(' || tok.value === '[') depth++;
+    else if (tok.value === '}' || tok.value === ')' || tok.value === ']') {
+      if (--depth === 0) {
+        const next = p.peek(i + 1);
+        return ['==', '!=', '<', '>', '<=', '>=', '=', ':=', '+', '-', '*', '/', '%', 'in', '.', '['].includes(next.value);
+      }
+    }
+  }
+}
+
 function parseNot(p, start) {
-  if (p.at('{') || p.at('(')) {
+  if ((p.at('{') && !opensComprehension(p) && !operatorAfterClose(p)) || p.at('(')) {
     const logicNot = syntaxOf('logic', 'not');
-    if (logicNot !== undefined) { const node = logicNot(p, null, start); renameBodyDecls(node); return node; }
+    if (logicNot !== undefined) {
+      // `{` may also open a set/object/comprehension term (`not {1, 2}`, `not {}`,
+      // `not {x | x := 1}`) and `(` a parenthesised term: when the body reading
+      // does not parse, fall back to the plain negated literal, as before.
+      const mark = p.mark();
+      try {
+        const node = logicNot(p, null, start);
+        renameBodyDecls(node);
+        return node;
+      } catch (err) {
+        if (err?.code !== 'rego_parse_error') throw err;
+        p.reset(mark);
+      }
+    }
   }
   const saved = p.logic;
   p.logic = new Set();
@@ -163,6 +211,15 @@ function bodiesOf(program) {
 }
 
 onStageError((name, error, program) => {
+  // A renamed declaration must never leak its fresh name into an error message:
+  // OPA names the variable as written (`var x assigned above`).
+  const unrename = (text) => text.replace(/__l021_\d+__/g, (fresh) => renamedFrom.get(fresh) ?? fresh);
+  if (error && typeof error.message === 'string' && error.message.includes('__l021_')) {
+    for (const entry of error.errors ?? []) {
+      if (typeof entry.message === 'string') entry.message = unrename(entry.message);
+    }
+    try { error.message = unrename(error.message); } catch { /* getter over errors */ }
+  }
   if (name !== 'modules' || error?.code !== 'rego_unsafe_var_error') return false;
   let moved = false;
   for (const { body, headVars } of bodiesOf(program)) {

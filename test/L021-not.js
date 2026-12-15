@@ -29,4 +29,12 @@ assert.equal(run(['package t\nimport future.keywords.and\nimport future.keywords
 // A declaration inside the body shadows the outer variable.
 assert.match(run(nb('a = 2\nnot { a := 1; a == 3 }\na == 2'), 'data.t.p = x'), /"x":true/);
 
+// `{` after not may open a set/object/comprehension term, not a body.
+assert.equal(run(nb('not {1, 2}'), 'data.t.p = x'), '[]');
+assert.equal(run(nb('not {}'), 'data.t.p = x'), '[]');
+assert.equal(run(nb('not {"a": 1}'), 'data.t.p = x'), '[]');
+assert.equal(run(nb('not {x | x := 1}'), 'data.t.p = x'), '[]');
+// Redeclaring inside the body is still a compile error.
+assert.throws(() => run(nb('not { x := 1; some x }'), 'data.t.p'), /assigned above/);
+
 console.log('L021-not ok');
